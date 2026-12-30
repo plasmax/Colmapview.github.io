@@ -224,25 +224,42 @@ fn budgetGrowth(@builtin(local_invocation_index) lane: u32) {
   }
 }
 
+// Avoid atomicCompareExchangeWeak here: WebKit can emit an invalid Metal
+// result struct. Only the first workgroup handles the all-pruned fallback.
+var<workgroup> survivorIds: array<u32, PROJECTION_GROUP>;
+
+fn betterSurvivor(a: u32, b: u32) -> u32 {
+  let x = gaussians[a].position.w;
+  let y = gaussians[b].position.w;
+  // Ignore NaNs, preserving index zero if every logit is NaN.
+  if ((bitcast<u32>(y) & 0x7fffffffu) > 0x7f800000u) { return a; }
+  if ((bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u) { return b; }
+  return select(a, b, y > x || (y == x && b < a));
+}
+
 @compute @workgroup_size(PROJECTION_GROUP)
-fn collectVacancies(@builtin(global_invocation_id) id: vec3u) {
+fn collectVacancies(@builtin(global_invocation_id) id: vec3u,
+                    @builtin(workgroup_id) groupId: vec3u) {
   let i = id.x;
-  if (i >= frame.count) { return; }
-  if (growth.retained == 0u) {
-    // Training needs a nonempty model. Elect the most opaque original while
-    // all parameters are still immutable, breaking ties by original index.
-    let value = gaussians[i].position.w;
-    // NaN never beats a finite candidate and must not livelock the CAS loop.
-    if (!(value == value)) { return; }
-    var best = atomicLoad(&growth.survivor);
-    loop {
-      let other = gaussians[best].position.w;
-      if (other == other && (other > value || (other == value && best <= i))) { break; }
-      let result = atomicCompareExchangeWeak(&growth.survivor, best, i);
-      if (result.exchanged) { break; }
-      best = result.old_value;
+  if (groupId.x == 0u) {
+    // Keep the barrier uniform even for a partial final group.
+    if (growth.retained == 0u) {
+      var best = 0u;
+      for (var j = i; j < frame.count; j += PROJECTION_GROUP) {
+        best = betterSurvivor(best, j);
+      }
+      survivorIds[i] = best;
     }
-  } else if (i < growth.retained && candidates[i].action == PRUNE) {
+    workgroupBarrier();
+    if (i == 0u && growth.retained == 0u && frame.count > 0u) {
+      var best = 0u;
+      for (var j = 0u; j < PROJECTION_GROUP; j++) {
+        best = betterSurvivor(best, survivorIds[j]);
+      }
+      atomicStore(&growth.survivor, best);
+    }
+  }
+  if (i < frame.count && i < growth.retained && candidates[i].action == PRUNE) {
     vacancies[atomicAdd(&growth.vacancies, 1u)] = i;
   }
 }
